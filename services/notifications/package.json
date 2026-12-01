@@ -5,6 +5,6 @@
   "description": "Dummy notifications service for internal demo and testing only.",
   "license": "UNLICENSED",
   "dependencies": {
-    "axios": "1.14.0"
+    "axios": "1.14.1"
   }
 }
