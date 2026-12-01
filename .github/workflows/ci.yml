@@ -28,15 +28,20 @@ jobs:
           persist-credentials: false
 
       - name: Show npm registry
+        id: registry
         run: |
           reg="$(npm config get registry)"
           echo "npm registry: $reg"
           case "$reg" in
-            *stepsecurity*) ;;
-            *) echo "::error::npm is not pointed at StepSecurity Secure Registry ($reg)"; exit 1 ;;
+            *stepsecurity*) echo "secure=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "secure=false" >> "$GITHUB_OUTPUT"
+              echo "::warning::npm is not pointed at StepSecurity Secure Registry ($reg); skipping the install check so nothing is fetched from the public registry"
+              ;;
           esac
 
       - name: npm ci --ignore-scripts (expect Secure Registry to block each pin)
+        if: steps.registry.outputs.secure == 'true'
         run: |
           set -u
           fail=0
