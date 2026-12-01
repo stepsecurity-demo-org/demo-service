@@ -1,0 +1,86 @@
+# Dummy repository for internal demo and testing only. Not a real service.
+# Shows StepSecurity Secure Registry refusing known-compromised npm versions pinned in
+# package-lock.json, and the Harden-Runner global block list dropping a known C2 domain.
+name: CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  supply-chain-defense:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Harden-Runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+          secure-registry: true
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show npm registry
+        run: |
+          reg="$(npm config get registry)"
+          echo "npm registry: $reg"
+          case "$reg" in
+            *stepsecurity*) ;;
+            *) echo "::error::npm is not pointed at StepSecurity Secure Registry ($reg)"; exit 1 ;;
+          esac
+
+      - name: npm ci --ignore-scripts (expect Secure Registry to block each pin)
+        run: |
+          set -u
+          fail=0
+          for pkg in axios chalk @ctrl/tinycolor; do
+            ver="$(jq -r --arg p "node_modules/$pkg" '.packages[$p].version' package-lock.json)"
+            dir="$(mktemp -d)"
+            # One lockfile per package so each refusal is printed (npm stops at the first 403).
+            jq --arg p "$pkg" '{name, version, private, dependencies: {($p): .dependencies[$p]}}' package.json > "$dir/package.json"
+            jq --arg p "$pkg" '.packages |= with_entries(select(.key == "" or .key == ("node_modules/" + $p)))
+              | .packages[""].dependencies |= {($p): .[$p]}' package-lock.json > "$dir/package-lock.json"
+            echo "::group::npm ci $pkg@$ver"
+            if (cd "$dir" && npm ci --ignore-scripts --no-audit --no-fund) > "$dir/npm.log" 2>&1; then
+              cat "$dir/npm.log"
+              echo "::endgroup::"
+              echo "::error::npm ci INSTALLED $pkg@$ver - compromised version was NOT blocked"
+              fail=1
+              continue
+            fi
+            cat "$dir/npm.log"
+            echo "::endgroup::"
+            if [ -e "$dir/node_modules/$pkg" ]; then
+              echo "::error::$pkg@$ver landed in node_modules"
+              fail=1
+            elif grep -q "blocked by security policy" "$dir/npm.log"; then
+              echo "BLOCKED $pkg@$ver: $(grep -m1 -o "'$pkg@$ver' is blocked by security policy[^\"]*" "$dir/npm.log" || grep -m1 'blocked by security policy' "$dir/npm.log")"
+              echo "- \`$pkg@$ver\`: blocked by Secure Registry" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::npm ci for $pkg@$ver failed, but not with a Secure Registry refusal"
+              fail=1
+            fi
+          done
+          exit "$fail"
+
+      - name: DNS-only lookup of known C2 domain (no connection is made)
+        run: |
+          echo "--- control: github.com"
+          dig +time=3 +tries=1 +noall +answer github.com | tee control.txt
+          if [ ! -s control.txt ]; then echo "::error::control lookup of github.com failed"; exit 1; fi
+          echo "--- sfrclak.com (axios 1.14.1 C2)"
+          dig +time=3 +tries=1 sfrclak.com || true
+          getent hosts sfrclak.com && resolved=1 || resolved=0
+          if [ "$resolved" = 1 ]; then
+            echo "::error::sfrclak.com RESOLVED - DNS was not blocked"
+            exit 1
+          fi
+          echo "sfrclak.com did NOT resolve: blocked by Harden-Runner global block list"
+          echo "- \`sfrclak.com\`: DNS resolution blocked" >> "$GITHUB_STEP_SUMMARY"
